@@ -8,16 +8,23 @@
  * POST /authorize
  *      -> verifies the credentials against Bluesky, then redirects back to the
  *         client with a short-lived, encrypted authorization code.
+ *
+ * Every redirect back to the client (success AND error) carries `iss`
+ * (RFC 9207), which MCP 2026-07-28 clients validate before redeeming a code.
+ *
+ * client_id may be a Client ID Metadata Document URL (https://...), a
+ * dynamically registered (deprecated) sealed ID, or a manually typed ID.
  */
 
 import { BlueskyClient } from '@/bluesky-client';
 import {
   createAuthCode,
   escapeHtml,
+  getBaseUrl,
+  getClientName,
   isOAuthConfigured,
   isRedirectUriAllowed,
-  isValidCodeChallenge,
-  readClientId
+  isValidCodeChallenge
 } from '@/oauth';
 
 export const runtime = 'nodejs';
@@ -53,7 +60,7 @@ const HTML_HEADERS: Record<string, string> = {
 
 // ── Validation ───────────────────────────────────────────────────────────────
 
-function validateAuthorizeRequest(get: (key: string) => string | null): Validation {
+async function validateAuthorizeRequest(get: (key: string) => string | null): Promise<Validation> {
   const clientId = get('client_id') ?? '';
   const redirectUri = get('redirect_uri') ?? '';
   const state = get('state');
@@ -62,7 +69,7 @@ function validateAuthorizeRequest(get: (key: string) => string | null): Validati
   if (!clientId || clientId.length > 2000) {
     return { ok: false, fatal: true, error: 'invalid_request', description: 'Missing or invalid client_id.' };
   }
-  if (!redirectUri || !isRedirectUriAllowed(clientId, redirectUri)) {
+  if (!redirectUri || !(await isRedirectUriAllowed(clientId, redirectUri))) {
     return {
       ok: false,
       fatal: true,
@@ -147,9 +154,12 @@ function renderError(message: string, status = 400): Response {
   return new Response(html, { status, headers: HTML_HEADERS });
 }
 
-function renderForm(params: AuthorizeParams, options: { error?: string; identifier?: string; status?: number } = {}): Response {
+async function renderForm(
+  params: AuthorizeParams,
+  options: { error?: string; identifier?: string; status?: number } = {}
+): Promise<Response> {
   const redirectHost = new URL(params.redirectUri).host;
-  const clientName = readClientId(params.clientId)?.name;
+  const clientName = await getClientName(params.clientId);
 
   const appLabel = clientName
     ? `<strong>${escapeHtml(clientName)}</strong> (<code>${escapeHtml(redirectHost)}</code>)`
@@ -186,26 +196,34 @@ ${errorBlock}
   });
 }
 
-function redirectTo(url: URL): Response {
+function redirectTo(url: URL, issuer: string): Response {
+  // RFC 9207: identify the authorization server in every authorization response.
+  url.searchParams.set('iss', issuer);
   return new Response(null, {
     status: 303,
     headers: { Location: url.toString(), 'Cache-Control': 'no-store' }
   });
 }
 
-function redirectWithError(redirectUri: string, error: string, description: string, state?: string | null): Response {
+function redirectWithError(
+  redirectUri: string,
+  issuer: string,
+  error: string,
+  description: string,
+  state?: string | null
+): Response {
   const url = new URL(redirectUri);
   url.searchParams.set('error', error);
   url.searchParams.set('error_description', description);
   if (state) url.searchParams.set('state', state);
-  return redirectTo(url);
+  return redirectTo(url, issuer);
 }
 
-function handleInvalid(validation: Extract<Validation, { ok: false }>): Response {
+function handleInvalid(validation: Extract<Validation, { ok: false }>, issuer: string): Response {
   if (validation.fatal || !validation.redirectUri) {
     return renderError(validation.description);
   }
-  return redirectWithError(validation.redirectUri, validation.error, validation.description, validation.state);
+  return redirectWithError(validation.redirectUri, issuer, validation.error, validation.description, validation.state);
 }
 
 // ── Handlers ─────────────────────────────────────────────────────────────────
@@ -215,9 +233,10 @@ export async function GET(req: Request) {
     return renderError('This server is not configured for OAuth yet (OAUTH_SECRET is missing).', 500);
   }
 
+  const issuer = getBaseUrl(req);
   const search = new URL(req.url).searchParams;
-  const validation = validateAuthorizeRequest(key => search.get(key));
-  if (!validation.ok) return handleInvalid(validation);
+  const validation = await validateAuthorizeRequest(key => search.get(key));
+  if (!validation.ok) return handleInvalid(validation, issuer);
 
   return renderForm(validation.params);
 }
@@ -226,6 +245,8 @@ export async function POST(req: Request) {
   if (!isOAuthConfigured()) {
     return renderError('This server is not configured for OAuth yet (OAUTH_SECRET is missing).', 500);
   }
+
+  const issuer = getBaseUrl(req);
 
   let form: FormData;
   try {
@@ -239,12 +260,12 @@ export async function POST(req: Request) {
     return typeof value === 'string' ? value : null;
   };
 
-  const validation = validateAuthorizeRequest(get);
-  if (!validation.ok) return handleInvalid(validation);
+  const validation = await validateAuthorizeRequest(get);
+  if (!validation.ok) return handleInvalid(validation, issuer);
   const { params } = validation;
 
   if (get('action') === 'deny') {
-    return redirectWithError(params.redirectUri, 'access_denied', 'The user denied the request.', params.state);
+    return redirectWithError(params.redirectUri, issuer, 'access_denied', 'The user denied the request.', params.state);
   }
 
   const identifier = (get('identifier') ?? '').trim().replace(/^@/, '').slice(0, 320);
@@ -281,5 +302,5 @@ export async function POST(req: Request) {
   const target = new URL(params.redirectUri);
   target.searchParams.set('code', code);
   if (params.state) target.searchParams.set('state', params.state);
-  return redirectTo(target);
+  return redirectTo(target, issuer);
 }
