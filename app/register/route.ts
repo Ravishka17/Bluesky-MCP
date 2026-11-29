@@ -1,16 +1,27 @@
 /**
  * RFC 7591 - Dynamic Client Registration
  *
+ * DEPRECATED in MCP 2026-07-28 in favour of Client ID Metadata Documents
+ * (the client_id is an https:// URL that hosts the client's metadata; see
+ * src/oauth.ts). This endpoint stays for clients that have not migrated yet.
+ *
  * POST /register
- *   { "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"], "client_name": "Claude" }
+ *   { "redirect_uris": ["https://claude.ai/api/mcp/auth_callback"],
+ *     "client_name": "Claude",
+ *     "application_type": "web" }
  *
  * Stateless: the returned client_id is an encrypted blob that carries the
  * registered redirect URIs, so nothing has to be stored on the server.
+ *
+ * application_type ("web" | "native") follows OpenID Connect rules: "web"
+ * clients may only use https:// redirect URIs, "native" clients may also use
+ * loopback http:// URIs. If omitted it is inferred from the redirect URIs.
  */
 
 import {
   CORS_HEADERS,
   createClientId,
+  isLoopbackUrl,
   isOAuthConfigured,
   isRegistrableRedirectUri,
   jsonResponse,
@@ -48,6 +59,24 @@ export async function POST(req: Request) {
     redirectUris.push(uri);
   }
 
+  const hasLoopback = redirectUris.some(uri => isLoopbackUrl(new URL(uri)));
+
+  let applicationType: 'web' | 'native';
+  if (body.application_type === undefined) {
+    applicationType = hasLoopback ? 'native' : 'web';
+  } else if (body.application_type === 'web' || body.application_type === 'native') {
+    applicationType = body.application_type;
+  } else {
+    return oauthError('invalid_client_metadata', 'application_type must be "web" or "native".');
+  }
+
+  if (applicationType === 'web' && hasLoopback) {
+    return oauthError(
+      'invalid_redirect_uri',
+      'Clients with application_type "web" must use https:// redirect URIs. Use "native" for loopback URLs.'
+    );
+  }
+
   const clientName =
     typeof body.client_name === 'string' ? body.client_name.trim().slice(0, 100) : undefined;
 
@@ -59,6 +88,7 @@ export async function POST(req: Request) {
       client_id_issued_at: Math.floor(Date.now() / 1000),
       client_name: clientName || undefined,
       redirect_uris: redirectUris,
+      application_type: applicationType,
       grant_types: ['authorization_code', 'refresh_token'],
       response_types: ['code'],
       token_endpoint_auth_method: 'none'
