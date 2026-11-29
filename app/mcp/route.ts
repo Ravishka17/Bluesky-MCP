@@ -1,15 +1,26 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createMCPServer } from '@/mcp-server';
-import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
-import {
-  CORS_HEADERS,
-  credentialsFromAccessToken,
-  isSealedAccessToken,
-  unauthorizedResponse
-} from '@/oauth';
+import { createMcpHandler } from '@modelcontextprotocol/server';
+import { createMCPServer, SERVER_VERSION } from '@/mcp-server';
+import { extractCredentials } from '@/auth-headers';
+import { CORS_HEADERS, unauthorizedResponse } from '@/oauth';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+
+/**
+ * One handler serves every client:
+ *  - MCP 2026-07-28 clients (stateless, no initialize, per-request _meta), and
+ *  - 2025-era clients that open with `initialize` (served statelessly from the
+ *    same factory; this is createMcpHandler's default `legacy: 'stateless'`).
+ *
+ * The factory runs once per HTTP request. It receives the inbound Request, so
+ * the caller's Bluesky credentials are read from that request's headers and
+ * closed over for exactly that request - nothing is stored between requests.
+ */
+const handler = createMcpHandler(ctx => {
+  const { identifier, password } = extractCredentials(ctx.requestInfo?.headers ?? new Headers());
+  return createMCPServer({ identifier, password });
+});
 
 /**
  * Add CORS headers to any Response (including streamed ones).
@@ -37,78 +48,44 @@ function allowAnonymous(): boolean {
 }
 
 /**
- * Parse credentials from a "identifier:password" combined string.
- * Splits on the FIRST colon only, so passwords containing colons are safe.
+ * DNS-rebinding protection required by the Streamable HTTP transport (the SDK
+ * handler validates no Host/Origin itself): when an Origin header is present
+ * and MCP_ALLOWED_ORIGINS (comma-separated) is configured, any other origin
+ * gets a 403. When MCP_ALLOWED_ORIGINS is unset, all origins are accepted
+ * (this is a public, bearer-protected remote endpoint, and browser clients
+ * such as MCP Playground need it).
  */
-function parseCombined(value: string): { identifier: string; password: string } | null {
-  const colonIndex = value.indexOf(':');
-  if (colonIndex === -1) return null;
-  const identifier = value.substring(0, colonIndex).trim();
-  const password = value.substring(colonIndex + 1).trim();
-  if (!identifier || !password) return null;
-  return { identifier, password };
-}
+function checkOrigin(req: NextRequest): Response | null {
+  const origin = req.headers.get('origin');
+  if (!origin) return null;
 
-/**
- * Extract Bluesky credentials from the request using one of four methods:
- *
- * Method 1 - Two separate headers (HuggingChat, curl):
- *   X-BLUESKY-IDENTIFIER: handle.bsky.social
- *   X-BLUESKY-PASSWORD: your-app-password
- *
- * Method 2 - Single combined header (Vibe, custom clients):
- *   X-BLUESKY-CREDENTIALS: handle.bsky.social:your-app-password
- *
- * Method 3 - Authorization Bearer with combined credentials (MCP Playground):
- *   Authorization: Bearer handle.bsky.social:your-app-password
- *
- * Method 4 - OAuth 2.1 access token issued by /token (Claude custom connector):
- *   Authorization: Bearer bmcp_at_...
- *   If the token is invalid or expired, invalidToken is set so the caller can
- *   answer with 401 and trigger a refresh / re-authorization.
- */
-function extractCredentials(req: NextRequest): {
-  identifier?: string;
-  password?: string;
-  invalidToken?: boolean;
-} {
-  // Method 1: two explicit headers (highest priority)
-  const identifier = req.headers.get('x-bluesky-identifier') ?? undefined;
-  const password = req.headers.get('x-bluesky-password') ?? undefined;
-  if (identifier && password) {
-    return { identifier, password };
+  const allowed = (process.env.MCP_ALLOWED_ORIGINS || '')
+    .split(',')
+    .map(entry => entry.trim())
+    .filter(entry => entry.length > 0);
+
+  if (allowed.length === 0 || allowed.includes('*') || allowed.includes(origin)) {
+    return null;
   }
 
-  // Method 2: single combined header
-  const combined = req.headers.get('x-bluesky-credentials');
-  if (combined) {
-    const parsed = parseCombined(combined);
-    if (parsed) return parsed;
-  }
-
-  // Methods 3 + 4: Authorization: Bearer ...
-  const authHeader = req.headers.get('authorization');
-  if (authHeader?.startsWith('Bearer ')) {
-    const token = authHeader.substring(7).trim();
-
-    // Method 4: OAuth access token
-    if (isSealedAccessToken(token)) {
-      const login = credentialsFromAccessToken(token);
-      if (login) return login;
-      return { invalidToken: true };
-    }
-
-    // Method 3: legacy handle:password
-    const parsed = parseCombined(token);
-    if (parsed) return parsed;
-  }
-
-  return {};
+  return withCors(
+    NextResponse.json(
+      {
+        jsonrpc: '2.0',
+        error: { code: -32600, message: 'Origin not allowed' },
+        id: null
+      },
+      { status: 403 }
+    )
+  );
 }
 
 export async function POST(req: NextRequest) {
   try {
-    const { identifier, password, invalidToken } = extractCredentials(req);
+    const originError = checkOrigin(req);
+    if (originError) return originError;
+
+    const { identifier, password, invalidToken } = extractCredentials(req.headers);
 
     if (invalidToken) {
       return unauthorizedResponse(req, 'invalid_token', 'The access token is invalid or has expired');
@@ -118,11 +95,8 @@ export async function POST(req: NextRequest) {
       return unauthorizedResponse(req);
     }
 
-    const server = createMCPServer({ identifier, password });
-    const transport = new WebStandardStreamableHTTPServerTransport();
-
-    await server.connect(transport);
-    return withCors(await transport.handleRequest(req));
+    // The SDK validates protocol headers, _meta, versions and dispatches.
+    return withCors(await handler.fetch(req));
   } catch (error) {
     console.error('MCP POST error:', error);
     return withCors(
@@ -141,12 +115,24 @@ export async function POST(req: NextRequest) {
   }
 }
 
-export async function GET() {
+/**
+ * The 2026-07-28 transport has no standalone GET stream. Clients that ask for
+ * one (Accept: text/event-stream) get 405; a plain GET returns a small status
+ * document that is handy for checking a deployment in a browser or with curl.
+ */
+export async function GET(req: NextRequest) {
+  const accept = req.headers.get('accept') ?? '';
+  if (accept.includes('text/event-stream')) {
+    return withCors(new Response(null, { status: 405, headers: { Allow: 'POST, OPTIONS' } }));
+  }
+
   return withCors(
     NextResponse.json({
       status: 'MCP endpoint active',
-      version: '1.0.0',
-      transport: 'WebStandardStreamableHTTPServerTransport (POST only)',
+      version: SERVER_VERSION,
+      transport: 'Streamable HTTP (POST only, stateless)',
+      protocolVersions: ['2026-07-28'],
+      legacyClients: 'Clients that send an initialize request are still served (2025-era revisions)',
       auth: {
         methods: [
           'OAuth 2.1 (Claude custom connector): discovery at /.well-known/oauth-authorization-server',
@@ -157,6 +143,13 @@ export async function GET() {
       }
     })
   );
+}
+
+/**
+ * Sessions were removed in 2026-07-28, so there is nothing to terminate.
+ */
+export async function DELETE() {
+  return withCors(new Response(null, { status: 405, headers: { Allow: 'POST, OPTIONS' } }));
 }
 
 export async function OPTIONS() {
