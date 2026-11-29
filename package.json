@@ -1,16 +1,20 @@
 {
   "name": "bluesky-mcp",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint"
+    "lint": "next lint",
+    "test:mcp": "bash test_mcp_2026.sh"
   },
   "dependencies": {
     "@atproto/api": "^0.13.8",
-    "@modelcontextprotocol/sdk": "^1.10.3",
+    "@modelcontextprotocol/server": "^2.0.0",
     "better-react-mathjax": "^1.0.3",
     "cors": "^2.8.5",
     "express": "^4.21.0",
@@ -18,7 +22,7 @@
     "next": "^15.3.3",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "zod": "^3.24.2"
+    "zod": "^4.2.0"
   },
   "devDependencies": {
     "@types/cors": "^2.8.17",
