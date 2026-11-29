@@ -11,13 +11,20 @@
  *  - The only server-side secret is OAUTH_SECRET, an ENCRYPTION KEY (not a
  *    credential). Rotating it invalidates every token that was ever issued.
  *
+ * Client identification (MCP 2026-07-28):
+ *  - Client ID Metadata Documents (CIMD, preferred): the client_id IS an
+ *    https:// URL; we fetch it and read the client's redirect_uris from it.
+ *  - Dynamic Client Registration (RFC 7591): DEPRECATED in 2026-07-28 but kept
+ *    for clients that have not moved to CIMD yet.
+ *  - Manually typed client IDs: only known Claude callbacks / loopback URLs.
+ *
  * Flow:
  *  1. Client calls POST /mcp without a token -> 401 + WWW-Authenticate header
  *  2. Client reads /.well-known/oauth-protected-resource[/mcp]
  *  3. Client reads /.well-known/oauth-authorization-server
- *  4. Client registers itself at POST /register (dynamic client registration)
+ *  4. Client identifies itself (CIMD URL, or POST /register)
  *  5. Client sends the user to GET /authorize (PKCE, S256)
- *  6. User enters handle + app password -> redirect back with ?code=...
+ *  6. User enters handle + app password -> redirect back with ?code=...&iss=...
  *  7. Client calls POST /token with the code + code_verifier
  *  8. Client calls POST /mcp with "Authorization: Bearer bmcp_at_..."
  */
@@ -29,6 +36,8 @@ import {
   randomBytes,
   timingSafeEqual
 } from 'crypto';
+import { lookup } from 'dns/promises';
+import { isIP } from 'net';
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -48,6 +57,11 @@ const DEFAULT_ALLOWED_REDIRECT_URIS = [
   'https://claude.com/api/mcp/auth_callback'
 ];
 
+/** Limits for fetching Client ID Metadata Documents. */
+const CIMD_TIMEOUT_MS = 5000;
+const CIMD_MAX_BYTES = 16 * 1024;
+const CIMD_CACHE_TTL_MS = 5 * 60 * 1000;
+
 /** CORS headers shared by every OAuth and MCP response. */
 export const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
@@ -61,7 +75,10 @@ export const CORS_HEADERS: Record<string, string> = {
     'x-bluesky-credentials',
     'mcp-session-id',
     'mcp-protocol-version',
-    'last-event-id'
+    'mcp-method',
+    'mcp-name',
+    'last-event-id',
+    '*'
   ].join(', '),
   'Access-Control-Expose-Headers': 'mcp-session-id, WWW-Authenticate',
   'Access-Control-Max-Age': '86400'
@@ -232,7 +249,7 @@ export function readRefreshToken(token: string): RefreshTokenData | null {
   };
 }
 
-// ── Dynamic client registration ──────────────────────────────────────────────
+// ── Dynamic client registration (DEPRECATED in MCP 2026-07-28) ───────────────
 
 /**
  * Create a stateless client_id that carries the registered redirect URIs.
@@ -249,6 +266,137 @@ export function readClientId(clientId: string): ClientData | null {
   const payload = unseal<ClientData>(clientId, 'client', CLIENT_ID_PREFIX);
   if (!payload || !Array.isArray(payload.redirectUris)) return null;
   return { redirectUris: payload.redirectUris, name: payload.name };
+}
+
+// ── Client ID Metadata Documents (CIMD) ──────────────────────────────────────
+
+interface CachedMetadata {
+  data: ClientData | null;
+  expiresAt: number;
+}
+
+// Public metadata only (never credentials); per-instance, safe to lose.
+const metadataCache = new Map<string, CachedMetadata>();
+
+/**
+ * A CIMD client_id is an https:// URL with a path, no fragment, no userinfo.
+ */
+export function isMetadataDocumentClientId(clientId: string): boolean {
+  try {
+    const url = new URL(clientId);
+    return (
+      url.protocol === 'https:' &&
+      url.pathname.length > 1 &&
+      !url.hash &&
+      !url.username &&
+      !url.password
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True for loopback, private, link-local and other non-public addresses.
+ */
+function isPrivateAddress(address: string): boolean {
+  const version = isIP(address);
+
+  if (version === 4) {
+    const [a, b] = address.split('.').map(Number);
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      a >= 224
+    );
+  }
+
+  if (version === 6) {
+    const lower = address.toLowerCase();
+    if (lower === '::' || lower === '::1') return true;
+    if (lower.startsWith('fc') || lower.startsWith('fd')) return true; // unique local
+    if (lower.startsWith('fe8') || lower.startsWith('fe9') || lower.startsWith('fea') || lower.startsWith('feb')) {
+      return true; // link-local
+    }
+    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(lower);
+    if (mapped) return isPrivateAddress(mapped[1]);
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Fetch and validate a Client ID Metadata Document. Returns null when the
+ * document cannot be fetched or is invalid. Guards against SSRF: https only,
+ * no IP literals, no private/loopback resolution, no redirects, short timeout,
+ * small size cap.
+ */
+export async function fetchClientMetadataDocument(clientId: string): Promise<ClientData | null> {
+  const cached = metadataCache.get(clientId);
+  if (cached && cached.expiresAt > Date.now()) return cached.data;
+
+  const data = await fetchClientMetadataDocumentUncached(clientId);
+  metadataCache.set(clientId, { data, expiresAt: Date.now() + CIMD_CACHE_TTL_MS });
+  return data;
+}
+
+async function fetchClientMetadataDocumentUncached(clientId: string): Promise<ClientData | null> {
+  if (!isMetadataDocumentClientId(clientId)) return null;
+
+  const url = new URL(clientId);
+  const hostname = url.hostname;
+  if (hostname === 'localhost' || hostname.endsWith('.localhost') || isIP(hostname.replace(/^\[|\]$/g, '')) !== 0) {
+    return null;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), CIMD_TIMEOUT_MS);
+
+  try {
+    const addresses = await lookup(hostname, { all: true });
+    if (addresses.length === 0 || addresses.some(entry => isPrivateAddress(entry.address))) {
+      return null;
+    }
+
+    const response = await fetch(url.toString(), {
+      method: 'GET',
+      redirect: 'manual',
+      headers: { Accept: 'application/json' },
+      signal: controller.signal
+    });
+    if (!response.ok) return null;
+
+    const declaredLength = Number(response.headers.get('content-length') ?? '0');
+    if (declaredLength > CIMD_MAX_BYTES) return null;
+
+    const text = await response.text();
+    if (text.length > CIMD_MAX_BYTES) return null;
+
+    const doc = JSON.parse(text) as Record<string, unknown>;
+    if (doc.client_id !== clientId) return null;
+
+    const uris = doc.redirect_uris;
+    if (!Array.isArray(uris) || uris.length === 0 || uris.length > 10) return null;
+
+    const redirectUris: string[] = [];
+    for (const uri of uris) {
+      if (typeof uri !== 'string' || !isRegistrableRedirectUri(uri)) return null;
+      redirectUris.push(uri);
+    }
+
+    const name = typeof doc.client_name === 'string' ? doc.client_name.trim().slice(0, 100) : undefined;
+    return { redirectUris, name: name || undefined };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 // ── Redirect URI + PKCE validation ───────────────────────────────────────────
@@ -276,12 +424,18 @@ export function isRegistrableRedirectUri(uri: string): boolean {
 
 /**
  * Decide whether a redirect_uri may receive an authorization code.
+ *  - Client ID Metadata Document client: must match a redirect URI in its document.
  *  - Dynamically registered client: must match one of its registered URIs.
  *  - Any other client_id: must be a known Claude callback, an entry from
  *    OAUTH_ALLOWED_REDIRECT_URIS, or a loopback URL.
  */
-export function isRedirectUriAllowed(clientId: string, redirectUri: string): boolean {
+export async function isRedirectUriAllowed(clientId: string, redirectUri: string): Promise<boolean> {
   if (!isRegistrableRedirectUri(redirectUri)) return false;
+
+  if (isMetadataDocumentClientId(clientId)) {
+    const document = await fetchClientMetadataDocument(clientId);
+    return document ? document.redirectUris.includes(redirectUri) : false;
+  }
 
   const registered = readClientId(clientId);
   if (registered) {
@@ -298,6 +452,16 @@ export function isRedirectUriAllowed(clientId: string, redirectUri: string): boo
   }
 
   return isLoopbackUrl(new URL(redirectUri));
+}
+
+/**
+ * Human-readable client name for the sign-in page (CIMD or DCR), if any.
+ */
+export async function getClientName(clientId: string): Promise<string | undefined> {
+  if (isMetadataDocumentClientId(clientId)) {
+    return (await fetchClientMetadataDocument(clientId))?.name;
+  }
+  return readClientId(clientId)?.name;
 }
 
 /**
@@ -321,7 +485,7 @@ export function verifyPkce(verifier: string, challenge: string): boolean {
 
 /**
  * Work out the public base URL of this deployment (no trailing slash).
- * Set PUBLIC_BASE_URL to force a value.
+ * Set PUBLIC_BASE_URL to force a value. This is also the OAuth issuer.
  */
 export function getBaseUrl(req: Request): string {
   const configured = process.env.PUBLIC_BASE_URL;
@@ -350,11 +514,16 @@ export function buildAuthorizationServerMetadata(base: string): Record<string, u
     issuer: base,
     authorization_endpoint: `${base}/authorize`,
     token_endpoint: `${base}/token`,
+    // Deprecated in MCP 2026-07-28, kept for clients without CIMD support.
     registration_endpoint: `${base}/register`,
     response_types_supported: ['code'],
     grant_types_supported: ['authorization_code', 'refresh_token'],
     code_challenge_methods_supported: ['S256'],
-    token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic']
+    token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'],
+    // Client ID Metadata Documents (preferred client identification).
+    client_id_metadata_document_supported: true,
+    // RFC 9207: authorization responses include `iss`.
+    authorization_response_iss_parameter_supported: true
   };
 }
 
